@@ -1,0 +1,85 @@
+name: Review du push par Claude
+
+# À chaque push sur n'importe quelle branche : Claude relit le diff
+# et envoie la review par e-mail.
+#
+# Secrets à créer (Settings > Secrets and variables > Actions) :
+#   ANTHROPIC_API_KEY  clé API Anthropic (console.anthropic.com)
+#   SMTP_USERNAME      adresse Gmail qui envoie le mail
+#   SMTP_PASSWORD      mot de passe d'application Gmail (pas le mot de passe du compte)
+#   REVIEW_EMAIL_TO    adresse qui reçoit la review
+
+on:
+  push:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  review:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Récupérer le code
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Construire le diff du push
+        id: diff
+        env:
+          BEFORE: ${{ github.event.before }}
+          AFTER: ${{ github.sha }}
+        run: |
+          # Premier push d'une branche (ou lancement manuel) : on prend le dernier commit
+          if [ -z "$BEFORE" ] || [ "$BEFORE" = "0000000000000000000000000000000000000000" ] \
+             || ! git cat-file -e "$BEFORE^{commit}" 2>/dev/null; then
+            if git rev-parse "$AFTER~1" >/dev/null 2>&1; then BEFORE="$AFTER~1"; else BEFORE=$(git hash-object -t tree /dev/null); fi
+          fi
+          git log --format='- %h %s (%an)' "$BEFORE..$AFTER" > commits.txt || git log -1 --format='- %h %s (%an)' "$AFTER" > commits.txt
+          git diff --stat "$BEFORE" "$AFTER" > stat.txt
+          # On limite la taille envoyée à l'API (~100 ko)
+          git diff "$BEFORE" "$AFTER" | head -c 100000 > diff.txt
+          echo "nb_commits=$(wc -l < commits.txt)" >> "$GITHUB_OUTPUT"
+
+      - name: Demander la review à Claude
+        env:
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+          REPO: ${{ github.repository }}
+          BRANCH: ${{ github.ref_name }}
+        run: |
+          PROMPT=$(printf 'Tu fais la code review du dernier push sur le dépôt %s (branche %s).\n\nCommits :\n%s\n\nFichiers modifiés :\n%s\n\nDiff :\n```diff\n%s\n```\n\nRédige en français une review concise en HTML simple (balises h3, p, ul, li, code uniquement, sans <html> ni <body>) avec : 1) un résumé du changement en 2 phrases, 2) les problèmes trouvés classés par gravité (bug, sécurité, accessibilité, cohérence), avec le fichier et la ligne, 3) des suggestions concrètes, 4) un verdict final (OK / à corriger). Si rien à signaler, dis-le simplement.' \
+            "$REPO" "$BRANCH" "$(cat commits.txt)" "$(cat stat.txt)" "$(cat diff.txt)")
+
+          jq -n --arg p "$PROMPT" '{
+            model: "claude-sonnet-5-5",
+            max_tokens: 4000,
+            messages: [{role: "user", content: $p}]
+          }' > request.json
+
+          curl -sS --fail-with-body https://api.anthropic.com/v1/messages \
+            -H "x-api-key: $ANTHROPIC_API_KEY" \
+            -H "anthropic-version: 2023-06-01" \
+            -H "content-type: application/json" \
+            -d @request.json > response.json
+
+          jq -r '[.content[] | select(.type=="text") | .text] | join("\n")' response.json > review.html
+          {
+            echo "<p><b>Dépôt :</b> $REPO — <b>branche :</b> $BRANCH</p>"
+            echo "<p><b>Commits :</b></p><pre>$(sed 's/</\&lt;/g' commits.txt)</pre>"
+            echo "<p><a href=\"${{ github.event.compare || format('{0}/{1}/commit/{2}', github.server_url, github.repository, github.sha) }}\">Voir le diff sur GitHub</a></p><hr>"
+            cat review.html
+          } > mail.html
+
+      - name: Envoyer la review par e-mail
+        uses: dawidd6/action-send-mail@v3
+        with:
+          server_address: smtp.gmail.com
+          server_port: 465
+          secure: true
+          username: ${{ secrets.SMTP_USERNAME }}
+          password: ${{ secrets.SMTP_PASSWORD }}
+          from: Review GitHub <${{ secrets.SMTP_USERNAME }}>
+          to: ${{ secrets.REVIEW_EMAIL_TO }}
+          subject: "Review du push sur ${{ github.repository }} (${{ github.ref_name }}, ${{ steps.diff.outputs.nb_commits }} commit(s))"
+          html_body: file://mail.html
